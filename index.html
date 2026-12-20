@@ -112,7 +112,7 @@ button:disabled{opacity:.4;cursor:default}
 </div>
 
 <p class="note" id="save" aria-live="polite"></p>
-<p class="note" id="ver">バージョン9</p>
+<p class="note" id="ver">バージョン10</p>
 <p class="note" id="rb"></p>
 <p class="note">複数のファイルをまとめて選ぶと、ファイル名の順（01, 02, 03…）に続けて再生します。選んだファイルと再生位置・速度はこのiPhoneの中に覚えておき、次に開いたときに続きから聞けます。ファイルはどこにも送信されません。</p>
 <audio id="au" preload="metadata"></audio>
@@ -171,7 +171,7 @@ const saveFiles=async()=>{
   }catch(e){dbErr=String(e.message||e);return null}
 };
 const showSaved=ok=>{const n=$('save');n.textContent=ok?'✓ このiPhoneに保存しました。次に開いたときも続きから聞けます。':'保存できませんでした（'+(dbErr||'不明')+'）。毎回ファイルを選び直す必要があります。';n.classList.toggle('bad',!ok)};
-const savePos=()=>{try{localStorage.setItem('pos',JSON.stringify({idx,t:au.currentTime||0}))}catch(e){}};
+const savePos=()=>{if(resumeAt>0)return;try{localStorage.setItem('pos',JSON.stringify({idx,t:au.currentTime||0}))}catch(e){}};
 
 // 目盛り：0.5〜2.0を0.1刻み、0.5ごとに長い線
 $('ticks').innerHTML=Array.from({length:16},(_,i)=>`<i class="${i%5===0?'m':''}"></i>`).join('');
@@ -196,9 +196,9 @@ $('keep').addEventListener('change',e=>setPitch(e.target.checked));
 
 const coll=new Intl.Collator('ja',{numeric:true,sensitivity:'base'});
 const esc=t=>t.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
-function load(i,autoplay){
+function load(i,autoplay,startAt){
   if(i<0||i>=files.length)return;
-  idx=i;const f=files[i];
+  idx=i;resumeAt=startAt>0?startAt:0;const f=files[i];
   if(url)URL.revokeObjectURL(url);
   url=URL.createObjectURL(f.blob);au.src=url;
   $('name').textContent=files.length>1?`${i+1}/${files.length}　${f.name}`:f.name;
@@ -206,19 +206,20 @@ function load(i,autoplay){
   document.querySelectorAll('#list li').forEach((li,j)=>li.classList.toggle('on',j===i));
   const on=document.querySelector('#list li.on');if(on)on.scrollIntoView({block:'nearest'});
   $('prev').disabled=i===0;$('next').disabled=i===files.length-1;
+  if(resumeAt){seek.value=resumeAt;$('cur').textContent=fmt(resumeAt);$('save').textContent=`前回の続き（${fmt(resumeAt)}）から再生します。`}
   savePos();
+  try{au.load()}catch(e){}
   if(autoplay)au.play().catch(()=>{});
 }
-function setup(list,start){
+function setup(list,start,startAt){
   files=list;
   $('list').innerHTML=files.length>1?files.map((f,i)=>`<li><button data-i="${i}"><span>${i+1}</span><span>${esc(f.name)}</span></button></li>`).join(''):'';
   document.querySelectorAll('.ctl button').forEach(b=>b.disabled=false);seek.disabled=false;
   $('clear').hidden=false;
-  load(start,false);
+  load(start,false,startAt);
 }
 $('pick').addEventListener('change',e=>{
   const fs=[...e.target.files];if(!fs.length)return;
-  resumeAt=0;
   setup(fs.sort((a,b)=>coll.compare(a.name,b.name)).map(f=>({name:f.name,blob:f})),0);
   $('save').textContent='保存中…（大きいファイルは少し時間がかかります）';$('save').classList.remove('bad');
   (async()=>{const a=await opfsSave();const b=await saveFiles();showSaved(a||b)})();
@@ -235,34 +236,43 @@ $('prev').addEventListener('click',()=>{if(au.currentTime>3)au.currentTime=0;els
 $('next').addEventListener('click',()=>load(idx+1,!au.paused));
 
 play.addEventListener('click',async()=>{
-  if(au.paused){au.playbackRate=+speed.value;try{await au.play()}catch(e){$('name').textContent='再生できませんでした：'+e.message}}
+  if(au.paused){au.playbackRate=+speed.value;applyResume();try{await au.play()}catch(e){$('name').textContent='再生できませんでした：'+e.message}}
   else au.pause();
 });
 au.addEventListener('play',()=>play.textContent='一時停止');
 au.addEventListener('pause',()=>{play.textContent='再生';savePos()});
 au.addEventListener('ended',()=>{if(idx<files.length-1)load(idx+1,true);else play.textContent='再生'});
-au.addEventListener('loadedmetadata',()=>{seek.max=au.duration;$('dur').textContent=fmt(au.duration);if(resumeAt){au.currentTime=Math.min(resumeAt,au.duration-1);resumeAt=0}});
-au.addEventListener('timeupdate',()=>{if(Date.now()-lastSave>3000){lastSave=Date.now();savePos()}if(!dragging)seek.value=au.currentTime;$('cur').textContent=fmt(au.currentTime)});
+// 前回の位置へ移動。iPhoneは早すぎる移動を無視することがあるので、位置が合うまで何度か試す
+const applyResume=()=>{
+  if(!resumeAt||au.readyState<1)return;
+  const d=au.duration,t=isFinite(d)&&d>1?Math.min(resumeAt,d-1):resumeAt;
+  if(Math.abs(au.currentTime-t)<1.5){resumeAt=0;savePos();return}
+  try{au.currentTime=t}catch(e){}
+};
+au.addEventListener('loadedmetadata',()=>{if(isFinite(au.duration)){seek.max=au.duration;$('dur').textContent=fmt(au.duration)}applyResume()});
+['loadeddata','canplay','playing','seeked'].forEach(ev=>au.addEventListener(ev,applyResume));
+au.addEventListener('timeupdate',()=>{if(resumeAt){applyResume();return}if(Date.now()-lastSave>3000){lastSave=Date.now();savePos()}if(!dragging)seek.value=au.currentTime;$('cur').textContent=fmt(au.currentTime)});
 // iOSは再生開始時に速度を戻すことがあるので、再生のたびに再設定する
 au.addEventListener('playing',()=>{au.playbackRate=+speed.value});
 
 seek.addEventListener('input',()=>{dragging=true;$('cur').textContent=fmt(+seek.value)});
-seek.addEventListener('change',()=>{au.currentTime=+seek.value;dragging=false});
+seek.addEventListener('change',()=>{resumeAt=0;au.currentTime=+seek.value;dragging=false;savePos()});
 
-const jump=d=>{if(au.src)au.currentTime=Math.min(Math.max(0,au.currentTime+d),au.duration||0)};
+const jump=d=>{if(resumeAt){au.currentTime=resumeAt;resumeAt=0}if(au.src)au.currentTime=Math.min(Math.max(0,au.currentTime+d),au.duration||0)};
 [['b10',-10],['f10',10]].forEach(([id,d])=>$(id).addEventListener('click',()=>jump(d)));
 
 let r=1,p=true;
 try{r=+(localStorage.getItem('rate')||1);p=localStorage.getItem('pitch')!=='0'}catch(e){}
 $('keep').checked=p;setPitch(p);setRate(r||1);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&files.length)savePos()});
+addEventListener('pagehide',()=>{if(files.length)savePos()});
 db.then(d=>{if(!d){const n=$('save');n.textContent='このブラウザではファイルを保存できません（'+dbErr+'）';n.classList.add('bad')}});
 // 診断表示：起動時に保存場所の状態を出す
 (async()=>{
   let ls='?';try{ls=localStorage.getItem('rate')!==null?'あり':'なし'}catch(e){ls='使えない'}
   const meta=await dbDo('readonly',st=>st.get('files'));
   let host='?';try{host=location.host.split('.')[0].slice(0,12)}catch(e){}
-  $('ver').textContent=`バージョン9 ／ 起動時の保存ファイル：${Array.isArray(meta)?meta.length+'件':'なし'} ／ 速度の記憶：${ls} ／ 場所：${host}`;
+  $('ver').textContent=`バージョン10 ／ 起動時の保存ファイル：${Array.isArray(meta)?meta.length+'件':'なし'} ／ 速度の記憶：${ls} ／ 場所：${host}`;
 })();
 // 前回のファイルを読み戻す
 (async()=>{
@@ -273,10 +283,10 @@ db.then(d=>{if(!d){const n=$('save');n.textContent='このブラウザではフ�
   }
   $('rb').textContent=`読み戻し：${list.length?src+' '+list.length+'件':'なし'}`;
   if(files.length||!list.length)return;
-  $('save').textContent='前回のファイルを読み込みました。';$('save').classList.remove('bad');
+  $('save').classList.remove('bad');
   let pos={idx:0,t:0};try{pos=JSON.parse(localStorage.getItem('pos'))||pos}catch(e){}
   const i=Math.min(Math.max(0,pos.idx|0),list.length-1);
-  resumeAt=+pos.t||0;setup(list,i);
+  setup(list,i,+pos.t||0);
 })();
 }
 </script>
